@@ -301,6 +301,42 @@ app.post("/api/tasks/:key/handoff", h(async (req, res) => {
   res.json(taskView(t));
 }));
 
+
+app.post("/api/projects", h(async (req, res) => {
+  const b = z.object({
+    key: PROJECT_KEY,
+    name: z.string().min(1).max(150),
+    description: z.string().max(5000).optional(),
+    github_repo: z.string().max(255).optional(),
+    lead_member_id: z.string().uuid(),
+  }).strict().parse(req.body);
+  const p: any = await call(tracker, "CreateProject", b, meta(res, who(res)));
+  res.status(201).json(projectView(p));
+}));
+
+app.post("/api/projects/:key/members", h(async (req, res) => {
+  const b = z.object({
+    member_id: z.string().uuid(),
+    role: z.enum(["MENTOR", "DEVELOPER"]),
+  }).strict().parse(req.body);
+  const m: any = await call(tracker, "AddProjectMember", {
+    project_key: PROJECT_KEY.parse(req.params.key),
+    member_id: b.member_id,
+    role: `PROJECT_ROLE_${b.role}`,
+  }, meta(res, who(res)));
+  res.status(201).json({ id: m.member_id, name: m.member?.full_name, role: strip(m.role, "PROJECT_ROLE_") });
+}));
+
+app.delete("/api/projects/:key/members/:member_id", h(async (req, res) => {
+  const role = z.enum(["MENTOR", "DEVELOPER"]).parse(req.query.role);
+  await call(tracker, "RemoveProjectMember", {
+    project_key: PROJECT_KEY.parse(req.params.key),
+    member_id: z.string().uuid().parse(req.params.member_id),
+    role: `PROJECT_ROLE_${role}`,
+  }, meta(res, who(res)));
+  res.status(204).end();
+}));
+
 app.use((_req, res) => {
   res.status(404).json({ error: "Not found" });
 });
