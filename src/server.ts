@@ -337,6 +337,11 @@ app.delete("/api/projects/:key/members/:member_id", h(async (req, res) => {
   res.status(204).end();
 }));
 
+app.post("/api/tasks/:key/approve", h(async (req, res) => {
+  const t: any = await call(tracker, "ApproveTask", { task_key: TASK_KEY.parse(req.params.key) }, meta(res, who(res)));
+  res.json(taskView(t));
+}));
+
 app.use((_req, res) => {
   res.status(404).json({ error: "Not found" });
 });
