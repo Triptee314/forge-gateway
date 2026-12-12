@@ -1,5 +1,5 @@
 import express, { type NextFunction, type Request, type Response } from "express";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { call, identity, tracker } from "./grpc.js";
 import { refreshKeys, verifyToken, type Auth } from "./keys.js";
@@ -85,7 +85,9 @@ const h =
 
 const app = express();
 app.disable("x-powered-by");
-app.use(express.json({ limit: "100kb" }));
+app.use((req, res, next) =>
+  req.path.startsWith("/webhooks/") ? next() : express.json({ limit: "100kb" })(req, res, next)
+);
 
 // 1. Every request gets a correlation id and a log line.
 app.use((req, res, next) => {
@@ -161,6 +163,117 @@ app.post("/api/auth/logout", h(async (req, res) => {
   const b = z.object({ refresh_token: z.string().min(1) }).parse(req.body);
   await call(identity, "Logout", b, meta(res));
   res.status(204).end();
+}));
+
+// ---------- GitHub webhooks (no user token: GitHub proves itself with a signature) ----------
+
+const WEBHOOK_SECRET = process.env.GITHUB_WEBHOOK_SECRET ?? "";
+const PIPELINE_SECRET = process.env.PIPELINE_SECRET ?? "";
+const CI_WORKFLOW = process.env.CI_WORKFLOW_NAME ?? "CI";
+const AGENT_LOGIN = (process.env.AGENT_REVIEW_LOGIN ?? "github-actions[bot]").toLowerCase();
+const NOTES_MARKER = /<!--\s*forge-notes:(\d{1,4})\s*-->/;
+const CI_RESULT: Record<string, string> = {
+  success: "CI_CONCLUSION_PASSED",
+  failure: "CI_CONCLUSION_FAILED",
+  timed_out: "CI_CONCLUSION_FAILED",
+  cancelled: "CI_CONCLUSION_CANCELLED",
+};
+
+// Did GitHub really send this? Recompute the signature over the exact bytes we received.
+function validSignature(raw: Buffer, header: string | undefined): boolean {
+  if (!WEBHOOK_SECRET || !header?.startsWith("sha256=")) return false; // no secret set: reject everything
+  const expected = createHmac("sha256", WEBHOOK_SECRET).update(raw).digest();
+  const given = Buffer.from(header.slice(7), "hex");
+  return given.length === expected.length && timingSafeEqual(given, expected);
+}
+
+// Finds CHK-142 in a branch name like chk-142-fix-login, or in a PR title.
+function firstKey(...texts: (string | undefined)[]): string | null {
+  for (const t of texts) {
+    const m = (t ?? "").match(/(?<![A-Za-z0-9])([A-Za-z]{2,10})-([0-9]{1,9})(?![A-Za-z0-9])/);
+    if (m) return `${m[1].toUpperCase()}-${Number(m[2])}`;
+  }
+  return null;
+}
+
+// A short-lived token for the github-bot, kept until shortly before it expires.
+let pipe: { token: string; expiresAt: number } | null = null;
+async function pipelineToken(cid: string): Promise<string> {
+  if (pipe && pipe.expiresAt > Date.now() + 30_000) return pipe.token;
+  const r: any = await call(identity, "IssuePipelineToken", {}, {
+    "x-pipeline-secret": PIPELINE_SECRET,
+    "x-correlation-id": cid,
+  });
+  pipe = { token: r.access_token, expiresAt: Number(r.expires_at.seconds) * 1000 };
+  return pipe.token;
+}
+
+app.post("/webhooks/github", express.raw({ type: "application/json", limit: "1mb" }), h(async (req, res) => {
+  const raw = req.body as Buffer;
+  if (!Buffer.isBuffer(raw) || !validSignature(raw, req.header("x-hub-signature-256"))) {
+    res.status(401).json({ error: "Invalid signature" });
+    return;
+  }
+  const event = req.header("x-github-event") ?? "";
+  const p = JSON.parse(raw.toString("utf8"));
+  const cid = res.locals.cid as string;
+  const toTracker = async (method: string, request: object) =>
+    (await call<any>(tracker, method, request, {
+      authorization: `Bearer ${await pipelineToken(cid)}`,
+      "x-correlation-id": cid,
+    })).recorded === true;
+  const repo = p.repository?.full_name as string | undefined;
+
+  if (event === "ping") {
+    res.json({ pong: true });
+    return;
+  }
+
+  // A pull request was opened, retitled or updated: link it to its task.
+  if (event === "pull_request" && repo &&
+      ["opened", "reopened", "edited", "synchronize", "ready_for_review"].includes(p.action)) {
+    const pr = p.pull_request;
+    const recorded = await toTracker("RecordPullRequest", {
+      repo, pr_number: pr.number, url: pr.html_url, title: pr.title ?? "", branch: pr.head?.ref ?? "",
+    });
+    res.json({ event, recorded });
+    return;
+  }
+
+  // The CI workflow finished.
+  if (event === "workflow_run" && repo && p.action === "completed" && p.workflow_run?.name === CI_WORKFLOW) {
+    const run = p.workflow_run;
+    const conclusion = CI_RESULT[run.conclusion];
+    const key = firstKey(run.head_branch);
+    const prNumber = run.pull_requests?.[0]?.number;
+    if (conclusion && key && prNumber) {
+      const recorded = await toTracker("RecordCiResult", {
+        task_key: key, repo, pr_number: prNumber, conclusion, run_url: run.html_url,
+        summary: `${run.name}: ${run.conclusion}`,
+      });
+      res.json({ event, recorded });
+      return;
+    }
+  }
+
+  // The review job posted its review. Only the agent's own account counts, and only with our marker.
+  if (event === "pull_request_review" && repo && p.action === "submitted" &&
+      String(p.review?.user?.login ?? "").toLowerCase() === AGENT_LOGIN) {
+    const body: string = p.review.body ?? "";
+    const marker = body.match(NOTES_MARKER);
+    const key = firstKey(p.pull_request?.head?.ref, p.pull_request?.title);
+    if (marker && key) {
+      const recorded = await toTracker("RecordAgentReview", {
+        task_key: key, repo, pr_number: p.pull_request.number,
+        summary: body.replace(NOTES_MARKER, "").trim().slice(0, 9000),
+        notes_count: Number(marker[1]), review_url: p.review.html_url,
+      });
+      res.json({ event, recorded });
+      return;
+    }
+  }
+
+  res.json({ ignored: event }); // a valid delivery we have no use for: answer 200 so GitHub is happy
 }));
 
 // ---------- everything below needs a signed-in user ----------
