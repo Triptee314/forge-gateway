@@ -1,5 +1,5 @@
 import express, { type NextFunction, type Request, type Response } from "express";
-import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { call, identity, tracker } from "./grpc.js";
 import { refreshKeys, verifyToken, type Auth } from "./keys.js";
@@ -458,6 +458,45 @@ app.post("/api/tasks/:key/approve", h(async (req, res) => {
 app.use((_req, res) => {
   res.status(404).json({ error: "Not found" });
 });
+
+// ---------- a second, tiny door for the review job ----------
+// The GitHub Actions review job runs on GitHub's servers and must read a task's acceptance criteria.
+// It gets its own small server with exactly ONE route, so the public tunnel never exposes login or tasks.
+
+const REVIEW_SECRET = process.env.REVIEW_SECRET ?? "";
+const digest = (s: string) => createHash("sha256").update(s).digest(); // equal length, so timingSafeEqual works
+
+const reviewer = express();
+reviewer.disable("x-powered-by");
+
+reviewer.get(
+  "/api/pipeline/tasks/:key/criteria",
+  (_req, res, next) => {
+    res.locals.cid = randomUUID();
+    next();
+  },
+  h(async (req, res) => {
+    const given = req.header("x-review-secret") ?? "";
+    if (!REVIEW_SECRET || !timingSafeEqual(digest(given), digest(REVIEW_SECRET))) {
+      res.status(401).json({ error: "Not allowed" });
+      return;
+    }
+    const cid = res.locals.cid as string;
+    const key = TASK_KEY.parse(req.params.key);
+    console.log(`[${cid}] review job asked for the criteria of ${key}`);
+    const r: any = await call(tracker, "GetAcceptanceCriteria", { task_key: key }, {
+      authorization: `Bearer ${await pipelineToken(cid)}`,
+      "x-correlation-id": cid,
+    });
+    res.json({ task_key: r.task_key, title: r.title, acceptance_criteria: r.acceptance_criteria });
+  })
+);
+
+reviewer.use((_req, res) => {
+  res.status(404).json({ error: "Not found" });
+});
+
+reviewer.listen(Number(process.env.REVIEW_PORT ?? 8081), () => console.log("review door listening on :8081"));
 
 const port = Number(process.env.PORT ?? 8080);
 await refreshKeys(); // fine if Identity is down: the file cache is used
