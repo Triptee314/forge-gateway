@@ -455,6 +455,51 @@ app.post("/api/tasks/:key/approve", h(async (req, res) => {
   res.json(taskView(t));
 }));
 
+
+// ---------- MCP access tokens (the MCP service owns them; the gateway only passes the request on) ----------
+
+const AI_URL = (process.env.AI_URL ?? "http://localhost:3000").replace(/\/+$/, "");
+
+async function toMcpService(res: Response, method: string, path: string, body?: unknown) {
+  let r: Awaited<ReturnType<typeof fetch>>;
+  try {
+    r = await fetch(`${AI_URL}${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${who(res).token}`, // the user's own token: the MCP service checks it again itself
+        "x-correlation-id": res.locals.cid as string,
+        "Content-Type": "application/json",
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch {
+    throw new HttpError(503, "The MCP service is not available right now");
+  }
+  res.setHeader("Cache-Control", "no-store");
+  if (r.status === 204) {
+    res.status(204).end();
+    return;
+  }
+  const data = await r.json().catch(() => ({ error: "Unexpected answer from the MCP service" }));
+  res.status(r.status).json(data);
+}
+
+app.get("/api/mcp/tokens", h(async (_req, res) => toMcpService(res, "GET", "/api/tokens")));
+
+app.post("/api/mcp/tokens", h(async (req, res) => {
+  const b = z.object({
+    name: z.string().trim().min(1).max(100),
+    days: z.number().int().min(1).max(365),
+    scopes: z.array(z.enum(["tasks:read", "tasks:write"])).min(1).max(2),
+  }).strict().parse(req.body);
+  await toMcpService(res, "POST", "/api/tokens", b);
+}));
+
+app.delete("/api/mcp/tokens/:id", h(async (req, res) => {
+  await toMcpService(res, "DELETE", `/api/tokens/${z.string().uuid().parse(req.params.id)}`);
+}));
+
 app.use((_req, res) => {
   res.status(404).json({ error: "Not found" });
 });
