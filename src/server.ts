@@ -500,6 +500,33 @@ app.delete("/api/mcp/tokens/:id", h(async (req, res) => {
   await toMcpService(res, "DELETE", `/api/tokens/${z.string().uuid().parse(req.params.id)}`);
 }));
 
+
+// ---------- Chat's REST calls: the gateway passes them on, Chat checks the token itself ----------
+
+const CHAT_URL = (process.env.CHAT_URL ?? "http://localhost:8085").replace(/\/+$/, "");
+
+app.use("/api/chat", h(async (req, res) => {
+  if (!["GET", "POST"].includes(req.method)) throw new HttpError(405, "Method not allowed");
+  if (req.url.includes("..") || req.url.includes("//")) throw new HttpError(400, "Bad path");
+  let r: Awaited<ReturnType<typeof fetch>>;
+  try {
+    r = await fetch(`${CHAT_URL}/api/chat${req.url === "/" ? "" : req.url}`, {
+      method: req.method,
+      headers: {
+        Authorization: `Bearer ${who(res).token}`,
+        "x-correlation-id": res.locals.cid as string,
+        "Content-Type": "application/json",
+      },
+      body: req.method === "POST" ? JSON.stringify(req.body ?? {}) : undefined,
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch {
+    throw new HttpError(503, "Chat is not available right now");
+  }
+  const data = await r.json().catch(() => ({ error: "Unexpected answer from Chat" }));
+  res.status(r.status).json(data);
+}));
+
 app.use((_req, res) => {
   res.status(404).json({ error: "Not found" });
 });
