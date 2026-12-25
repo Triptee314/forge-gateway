@@ -32,7 +32,11 @@ function toHttp(err: any): { status: number; message: string } {
     return { status: 400, message: err.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") };
   }
   const status = HTTP_STATUS[err?.code as number];
-  if (status) return { status, message: err.details || "Request failed" };
+  if (status && status < 500) return { status, message: err.details || "Request failed" };
+  if (status) {
+    console.error("upstream problem:", err?.details); // the detail stays in our log
+    return { status, message: "A service is not available right now. Please try again in a moment." };
+  }
   console.error("unexpected error", err); // never show internals to the caller
   return { status: 500, message: "Internal error" };
 }

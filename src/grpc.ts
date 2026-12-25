@@ -26,13 +26,22 @@ const pkg = grpc.loadPackageDefinition(definition) as any;
 
 const insecure = grpc.credentials.createInsecure(); // fine on your laptop
 
+// After a service restarts it may get a new address. Look the name up again quickly, and retry soon.
+const channelOptions = {
+  "grpc.dns_min_time_between_resolutions_ms": 2000,
+  "grpc.initial_reconnect_backoff_ms": 1000,
+  "grpc.max_reconnect_backoff_ms": 5000,
+};
+
 export const tracker = new pkg.forge.tracker.v1.TrackerService(
   process.env.TRACKER_ADDR ?? "127.0.0.1:9002",
-  insecure
+  insecure,
+  channelOptions
 );
 export const identity = new pkg.forge.identity.v1.IdentityService(
   process.env.IDENTITY_ADDR ?? "127.0.0.1:9001",
-  insecure
+  insecure,
+  channelOptions
 );
 
 // Call one method, and return the answer as a Promise.
