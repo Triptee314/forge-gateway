@@ -531,6 +531,23 @@ app.use("/api/chat", h(async (req, res) => {
   res.status(r.status).json(data);
 }));
 
+app.patch("/api/projects/:key", h(async (req, res) => {
+  const b = z.object({
+    name: z.string().trim().min(1).max(150).optional(),
+    description: z.string().max(5000).optional(),
+    github_repo: z.string().max(255).optional(), // owner/name, or "" to unlink
+  }).strict().parse(req.body);
+  const mask = Object.keys(b);
+  if (mask.length === 0) throw new HttpError(400, "Nothing to update");
+  const p: any = await call(tracker, "UpdateProject", {
+    project_key: PROJECT_KEY.parse(req.params.key),
+    update_mask: mask,
+    ...b,
+  }, meta(res, who(res)));
+  res.json(projectView(p));
+}));
+
+
 app.use((_req, res) => {
   res.status(404).json({ error: "Not found" });
 });
