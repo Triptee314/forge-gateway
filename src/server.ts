@@ -490,7 +490,7 @@ async function toMcpService(res: Response, method: string, path: string, body?: 
 }
 
 app.get("/api/mcp/tokens", h(async (_req, res) => toMcpService(res, "GET", "/api/tokens")));
-
+app.get("/api/agent-runs", h(async (_req, res) => toMcpService(res, "GET", "/api/agent-runs")));
 app.post("/api/mcp/tokens", h(async (req, res) => {
   const b = z.object({
     name: z.string().trim().min(1).max(100),
@@ -499,7 +499,13 @@ app.post("/api/mcp/tokens", h(async (req, res) => {
   }).strict().parse(req.body);
   await toMcpService(res, "POST", "/api/tokens", b);
 }));
-
+app.post("/api/agents/run", h(async (req, res) => {
+  const b = z.object({
+    agent: z.enum(["STANDUP", "NUDGE"]),
+    stale_days: z.number().int().min(0).max(30).optional(),
+  }).strict().parse(req.body);
+  await toMcpService(res, "POST", "/api/agents/run", b);
+}));
 app.delete("/api/mcp/tokens/:id", h(async (req, res) => {
   await toMcpService(res, "DELETE", `/api/tokens/${z.string().uuid().parse(req.params.id)}`);
 }));
