@@ -554,6 +554,66 @@ app.patch("/api/projects/:key", h(async (req, res) => {
 }));
 
 
+// ---------- labels, sub-tasks, dependencies and milestones (Tracker decides who may do what) ----------
+
+const extrasView = (e: any) => ({
+  labels: e.labels ?? [],
+  subtasks: (e.subtasks ?? []).map((s: any) => ({ id: s.id, title: s.title, done: !!s.is_done })),
+  blocks: (e.blocks ?? []).map((l: any) => ({ key: l.task_key, title: l.title, state: l.state })),
+  blocked_by: (e.blocked_by ?? []).map((l: any) => ({ key: l.task_key, title: l.title, state: l.state })),
+  milestone: e.milestone ? { id: e.milestone.id, name: e.milestone.name, due_date: e.milestone.due_date } : null,
+});
+const callExtras = async (res: Response, method: string, request: object) =>
+  extrasView(await call(tracker, method, request, meta(res, who(res))));
+
+app.get("/api/tasks/:key/extras", h(async (req, res) => {
+  res.json(await callExtras(res, "GetTaskExtras", { task_key: TASK_KEY.parse(req.params.key) }));
+}));
+
+app.put("/api/tasks/:key/labels", h(async (req, res) => {
+  const b = z.object({ labels: z.array(z.string().max(25)).max(8) }).strict().parse(req.body);
+  res.json(await callExtras(res, "SetTaskLabels", { task_key: TASK_KEY.parse(req.params.key), labels: b.labels }));
+}));
+
+app.post("/api/tasks/:key/blocked-by", h(async (req, res) => {
+  const b = z.object({ task_key: TASK_KEY }).strict().parse(req.body);
+  res.json(await callExtras(res, "AddDependency", { task_key: TASK_KEY.parse(req.params.key), blocked_by_key: b.task_key }));
+}));
+
+app.delete("/api/tasks/:key/blocked-by/:other", h(async (req, res) => {
+  res.json(await callExtras(res, "RemoveDependency", { task_key: TASK_KEY.parse(req.params.key), blocked_by_key: TASK_KEY.parse(req.params.other) }));
+}));
+
+app.put("/api/tasks/:key/milestone", h(async (req, res) => {
+  const b = z.object({ milestone_id: z.string().uuid().nullable() }).strict().parse(req.body);
+  res.json(await callExtras(res, "SetTaskMilestone", { task_key: TASK_KEY.parse(req.params.key), milestone_id: b.milestone_id ?? "" }));
+}));
+
+app.post("/api/tasks/:key/subtasks", h(async (req, res) => {
+  const b = z.object({ title: z.string().trim().min(1).max(255) }).strict().parse(req.body);
+  res.json(await callExtras(res, "AddSubtask", { task_key: TASK_KEY.parse(req.params.key), title: b.title }));
+}));
+
+app.patch("/api/tasks/:key/subtasks/:id", h(async (req, res) => {
+  const b = z.object({ done: z.boolean() }).strict().parse(req.body);
+  res.json(await callExtras(res, "SetSubtaskDone", { task_key: TASK_KEY.parse(req.params.key), subtask_id: z.string().uuid().parse(req.params.id), is_done: b.done }));
+}));
+
+app.delete("/api/tasks/:key/subtasks/:id", h(async (req, res) => {
+  res.json(await callExtras(res, "RemoveSubtask", { task_key: TASK_KEY.parse(req.params.key), subtask_id: z.string().uuid().parse(req.params.id) }));
+}));
+
+app.get("/api/projects/:key/milestones", h(async (req, res) => {
+  const r: any = await call(tracker, "ListMilestones", { project_key: PROJECT_KEY.parse(req.params.key) }, meta(res, who(res)));
+  res.json({ milestones: r.milestones.map((m: any) => ({ id: m.id, name: m.name, due_date: m.due_date })) });
+}));
+
+app.post("/api/projects/:key/milestones", h(async (req, res) => {
+  const b = z.object({ name: z.string().trim().min(1).max(150), due_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/) }).strict().parse(req.body);
+  const m: any = await call(tracker, "CreateMilestone", { project_key: PROJECT_KEY.parse(req.params.key), ...b }, meta(res, who(res)));
+  res.status(201).json({ id: m.id, name: m.name, due_date: m.due_date });
+}));
+
 app.use((_req, res) => {
   res.status(404).json({ error: "Not found" });
 });
